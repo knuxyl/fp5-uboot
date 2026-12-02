@@ -9,4 +9,4 @@ Because this is a read-only implementation, nothing is ever written to let the A
 
 Flashing the boot partition can be dangerous. If you can't read the source, configuration, or environment file and/or can't verify this won't brick your device then don't do this.
 
-Configuration was created by AI, [wiki page](https://wiki.postmarketos.org/wiki/Fairphone_5_(fairphone-fp5)) written by me
+Configuration was created by AI, [wiki](https://wiki.postmarketos.org/wiki/Fairphone_5_(fairphone-fp5)) u-boot section written by me
