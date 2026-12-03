@@ -18,7 +18,8 @@ Example U-Boot that can boot Android without changing active slot.
 > &emsp;0. Exit\
 > \
 > Press UP/DOWN to move, ENTER to select, ESQ to quit
-(Menu options are dynamic, it reads what OS is at that location)
+
+(Menu options are dynamic, it reads what OS is at that location)(U-Boot on Slot A cannot boot U-Boot on Slot B and vice versa)
 
 The primary concern while developing this was to make absolute sure U-Boot did not write anything anywhere other than the partition it is installed on (boot_x). There were reports of a broken boot control (qbootctl?) application that was bricking devices by writing to other partitions to change the active slot which caused the ABL to fail to boot and requires the fairphone 5's firehose edl programmer file to fix (only available to fairphone, someone please share ;)).
 
