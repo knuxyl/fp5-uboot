@@ -29,7 +29,7 @@ ABL will automatically change the slot after some number of boots because U-Boot
 I currently have U-Boot on boot_x on both slots with my androids boot, dtbo, and vendor_boot embedded. I used Universal Mass Storage to dump my boot partition after I installed Magisk to get root. Then built U-Boot with it embedded and everything works as expected.
 
 Some features
-Fastboot, USC Serial, Netconsole, TFTPboot, Universal Mass Storage
+Fastboot, USB Serial, Netconsole, TFTPboot, Universal Mass Storage
 Auto-boot, fastboot on startup
 splash and loading image
 
