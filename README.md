@@ -18,6 +18,7 @@ Example U-Boot that can boot Android without changing active slot.
 > &emsp;0. Exit\
 > \
 > Press UP/DOWN to move, ENTER to select, ESQ to quit
+(Menu options are dynamic, it reads what OS is at that location)
 
 Either boot Android's bootloader on Slot X or embed your android's boot, dtbo, and vendor_boot images directly into U-Boot. It is not required to embed android into U-Boot, it can work without it as long as it still has something somewhere else to boot.
 
