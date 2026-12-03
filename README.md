@@ -3,9 +3,32 @@ U-Boot for the Fairphone 5
 
 Example U-Boot that can boot Android without changing active slot.
 
-The only part thoroughly tested was booting Android. In order for U-boot to boot android, the slot U-boot is on must have that slots vbmeta_x flashed to the same vbmeta image as the android slot.
+> *** U-Boot Boot Menu ***\
+> \
+> &emsp;1. Boot Primary (Embedding)\
+> &emsp;2. Boot Secondary (not set)\
+> &emsp;3. Boot Embedded\
+> &emsp;4. Android on Slot B\
+> &emsp;5. EFI on SD Card\
+> &emsp;6. Universal Mass Storage\
+> &emsp;7. Communications\
+> &emsp;8. Settings\
+> &emsp;9. Reboot\
+> &emsp;a. Power Off\
+> &emsp;0. Exit\
+> \
+> Press UP/DOWN to move, ENTER to select, ESQ to quit
 
-Because this is a read-only implementation, nothing is ever written to let the ABL know it was a successful boot so the active slot will change after roughly 10 reboots. This is annoying but could probably be easily fixed. Finer polish like this is out of scope for now, I just needed to be able to boot android from u-boot.
+Either boot Android's bootloader on Slot X or embed your android's boot, dtbo, and vendor_boot images directly into U-Boot.
+
+ABL will automatically change the slot after some number of boots because U-Boot does not write anywhere so ABL doesn't see a successful boot which is why I added the option to embed android into U-Boot so U-Boot can be installed on both slots.
+
+I currently have U-Boot on boot_x on both slots with my androids boot, dtbo, and vendor_boot embedded. I used Universal Mass Storage to dump my boot partition after I installed Magisk to get root. Then built U-Boot with it embedded and everything works as expected.
+
+Some features
+Fastboot, USC Serial, Netconsole, TFTPboot, Universal Mass Storage
+Auto-boot, fastboot on startup
+splash and loading image
 
 Flashing the boot partition can be dangerous. If you can't read the source, configuration, or environment file and/or can't verify this won't brick your device then don't do this.
 
