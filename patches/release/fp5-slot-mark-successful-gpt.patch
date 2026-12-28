@@ -1,0 +1,579 @@
+--- a/cmd/gpt.c
++++ b/cmd/gpt.c
+@@ -10,6 +10,8 @@
+  * author: Piotr Wilczek <p.wilczek@samsung.com>
+  */
+ 
++#include <asm/byteorder.h>
++#include <asm/cache.h>
+ #include <blk.h>
+ #include <env.h>
+ #include <log.h>
+@@ -17,7 +19,7 @@
+ #include <command.h>
+ #include <part.h>
+ #include <part_efi.h>
+-#include <part.h>
++#include <u-boot/crc.h>
+ #include <exports.h>
+ #include <u-boot/uuid.h>
+ #include <linux/ctype.h>
+@@ -1116,6 +1118,558 @@
+ }
+ #endif
+ 
++/*
++ * ABL reads A/B slot state from the GPT entry attributes at byte 54:
++ * priority bits 48-49, active bit 50, retry bits 51-53, successful bit 54
++ * and unbootable bit 55.  The stock 'gpt write' command rewrites the whole
++ * table and clears these attributes, and no stock command can set one.
++ *
++ * slot_mark_successful validates both GPT copies and changes only the
++ * successful bit of the active slot's boot_<slot> entry, preserving every
++ * other byte of the table.  It requires the matching active slot to have
++ * nonzero priority, as ABL's GetActiveSlot does.  It writes the primary
++ * entry array, the primary header, the backup entry array and the backup
++ * header in that order, then reads all four back and checks them.
++ */
++#define SLOT_GPT_BLKSZ			4096
++#define SLOT_GPT_HEADER_SIZE		92
++#define SLOT_GPT_ENTRY_SIZE		128
++#define SLOT_GPT_MAX_ARRAY		0x4000
++#define SLOT_GPT_ATTR_PRIORITY		(3ULL << 48)
++#define SLOT_GPT_ATTR_ACTIVE		(1ULL << 50)
++#define SLOT_GPT_ATTR_SUCCESSFUL	(1ULL << 54)
++#define SLOT_GPT_ATTR_UNBOOTABLE	(1ULL << 55)
++
++struct slot_gpt {
++	struct blk_desc *desc;
++	u32 blksz;
++	lbaint_t disk_last_lba;
++	lbaint_t pri_lba;
++	lbaint_t bak_lba;
++	u32 entry_bytes;
++	u32 entry_blocks;
++	size_t ent_size;
++	u8 *hdr_p;
++	u8 *hdr_b;
++	u8 *ent_p;
++	u8 *ent_b;
++	gpt_header *ph;
++	gpt_header *bh;
++	int a_idx;
++	int b_idx;
++};
++
++static u32 slot_gpt_crc(const void *buf, u32 len)
++{
++	return crc32(0, buf, len);
++}
++
++static u64 slot_gpt_attr_get(const gpt_entry *e)
++{
++	__le64 raw;
++
++	memcpy(&raw, &e->attributes.raw, sizeof(raw));
++	return le64_to_cpu(raw);
++}
++
++static void slot_gpt_attr_set(gpt_entry *e, u64 attr)
++{
++	__le64 raw = cpu_to_le64(attr);
++
++	memcpy(&e->attributes.raw, &raw, sizeof(raw));
++}
++
++static bool slot_gpt_name_is(const gpt_entry *e, const char *name)
++{
++	size_t i, len = strlen(name);
++
++	if (len >= PARTNAME_SZ)
++		return false;
++	for (i = 0; i < len; i++) {
++		if (le16_to_cpu(e->partition_name[i]) != (u16)name[i])
++			return false;
++	}
++	for (i = len; i < PARTNAME_SZ; i++) {
++		if (le16_to_cpu(e->partition_name[i]) != 0)
++			return false;
++	}
++	return true;
++}
++
++static bool slot_gpt_guid_valid(const efi_guid_t *g)
++{
++	const u8 *p = (const u8 *)g;
++	size_t i;
++
++	for (i = 0; i < sizeof(*g); i++) {
++		if (p[i])
++			return true;
++	}
++	return false;
++}
++
++static void slot_gpt_fix_header(gpt_header *h)
++{
++	u32 hsize = le32_to_cpu(h->header_size);
++	u32 crc;
++
++	h->header_crc32 = 0;
++	crc = slot_gpt_crc(h, hsize);
++	h->header_crc32 = cpu_to_le32(crc);
++}
++
++static int slot_gpt_check_header(const char *cmd, const gpt_header *h,
++				  const char *which, lbaint_t my_lba,
++				  lbaint_t alt_lba, lbaint_t disk_last_lba)
++{
++	u32 hsize = le32_to_cpu(h->header_size);
++	u32 num = le32_to_cpu(h->num_partition_entries);
++	u32 esize = le32_to_cpu(h->sizeof_partition_entry);
++	u64 entry_bytes, entry_blocks, entry_lba, first, last;
++	gpt_header tmp;
++
++	if (le64_to_cpu(h->signature) != GPT_HEADER_SIGNATURE_UBOOT) {
++		printf("%s: %s GPT signature is not EFI PART\n", cmd, which);
++		return -EINVAL;
++	}
++	if (le32_to_cpu(h->revision) != GPT_HEADER_REVISION_V1) {
++		printf("%s: %s GPT revision is not 1.0\n", cmd, which);
++		return -EINVAL;
++	}
++	if (hsize != SLOT_GPT_HEADER_SIZE ||
++	    hsize != (u32)sizeof(gpt_header)) {
++		printf("%s: %s GPT header size is not 92\n", cmd, which);
++		return -EINVAL;
++	}
++	if (le32_to_cpu(h->reserved1) != 0) {
++		printf("%s: %s GPT reserved field is not zero\n", cmd, which);
++		return -EINVAL;
++	}
++	if (le64_to_cpu(h->my_lba) != (u64)my_lba ||
++	    le64_to_cpu(h->alternate_lba) != (u64)alt_lba) {
++		printf("%s: %s GPT LBA links are wrong\n", cmd, which);
++		return -EINVAL;
++	}
++	memcpy(&tmp, h, sizeof(tmp));
++	tmp.header_crc32 = 0;
++	if (slot_gpt_crc(&tmp, hsize) != le32_to_cpu(h->header_crc32)) {
++		printf("%s: %s GPT header CRC is wrong\n", cmd, which);
++		return -EINVAL;
++	}
++	if (esize != SLOT_GPT_ENTRY_SIZE ||
++	    esize != (u32)sizeof(gpt_entry)) {
++		printf("%s: %s GPT entry size is not 128\n", cmd, which);
++		return -EINVAL;
++	}
++	if (num == 0 || num > SLOT_GPT_MAX_ARRAY / SLOT_GPT_ENTRY_SIZE) {
++		printf("%s: %s GPT entry count is out of range\n", cmd, which);
++		return -EINVAL;
++	}
++	entry_bytes = (u64)num * esize;
++	entry_blocks = (entry_bytes + SLOT_GPT_BLKSZ - 1) / SLOT_GPT_BLKSZ;
++	if (entry_blocks == 0 ||
++	    entry_blocks > SLOT_GPT_MAX_ARRAY / SLOT_GPT_BLKSZ) {
++		printf("%s: %s GPT entry array is too large\n", cmd, which);
++		return -EINVAL;
++	}
++	first = le64_to_cpu(h->first_usable_lba);
++	last = le64_to_cpu(h->last_usable_lba);
++	entry_lba = le64_to_cpu(h->partition_entry_lba);
++	if (first < 2 || first > last || last >= (u64)disk_last_lba) {
++		printf("%s: %s GPT usable range is wrong\n", cmd, which);
++		return -EINVAL;
++	}
++	if ((u64)my_lba == GPT_PRIMARY_PARTITION_TABLE_LBA) {
++		if (entry_lba < 2 || entry_lba > first ||
++		    entry_blocks > first - entry_lba) {
++			printf("%s: %s GPT entry array is outside its area\n",
++			       cmd, which);
++			return -EINVAL;
++		}
++	} else if (entry_lba <= last || entry_lba > (u64)my_lba ||
++		   entry_blocks > (u64)my_lba - entry_lba) {
++		printf("%s: %s GPT entry array is outside its area\n",
++		       cmd, which);
++		return -EINVAL;
++	}
++	return 0;
++}
++
++static int slot_gpt_check_boot_entry(const char *cmd, const gpt_entry *e,
++				      const gpt_header *h, const char *which)
++{
++	u64 start = le64_to_cpu(e->starting_lba);
++	u64 end = le64_to_cpu(e->ending_lba);
++	u64 first = le64_to_cpu(h->first_usable_lba);
++	u64 last = le64_to_cpu(h->last_usable_lba);
++
++	if (!slot_gpt_guid_valid(&e->partition_type_guid)) {
++		printf("%s: %s has an empty partition type\n", cmd, which);
++		return -EINVAL;
++	}
++	if (start > end || start < first || end > last) {
++		printf("%s: %s partition range is outside the usable area\n",
++		       cmd, which);
++		return -EINVAL;
++	}
++	return 0;
++}
++
++static void slot_gpt_free(struct slot_gpt *g)
++{
++	free(g->hdr_p);
++	free(g->hdr_b);
++	free(g->ent_p);
++	free(g->ent_b);
++	memset(g, 0, sizeof(*g));
++}
++
++static int slot_gpt_read(struct slot_gpt *g, const char *cmd,
++			 const char *ifname, const char *devstr)
++{
++	struct blk_desc *desc;
++	lbaint_t disk_last_lba, pri_lba, bak_lba;
++	u32 blksz, num_entries, entry_bytes, entry_blocks;
++	size_t ent_size;
++	gpt_header *ph, *bh;
++	int dev, err = 0, i;
++	char *ep;
++
++	memset(g, 0, sizeof(*g));
++	dev = (int)dectoul(devstr, &ep);
++	if (!ep || ep[0] != '\0') {
++		printf("%s: '%s' is not a device number\n", cmd, devstr);
++		return -EINVAL;
++	}
++	desc = blk_get_dev(ifname, dev);
++	if (!desc) {
++		printf("%s: %s dev %d NOT available\n", cmd, ifname, dev);
++		return -ENODEV;
++	}
++	if (desc->blksz != SLOT_GPT_BLKSZ) {
++		printf("%s: refused: block size is %lu, need 4096\n",
++		       cmd, desc->blksz);
++		return -EINVAL;
++	}
++	if (desc->lba < 6) {
++		printf("%s: refused: device is too small\n", cmd);
++		return -EINVAL;
++	}
++	blksz = desc->blksz;
++	disk_last_lba = desc->lba - 1;
++	g->desc = desc;
++	g->blksz = blksz;
++	g->disk_last_lba = disk_last_lba;
++	g->a_idx = -1;
++	g->b_idx = -1;
++
++	g->hdr_p = memalign(ARCH_DMA_MINALIGN, blksz);
++	g->hdr_b = memalign(ARCH_DMA_MINALIGN, blksz);
++	if (!g->hdr_p || !g->hdr_b) {
++		printf("%s: out of memory\n", cmd);
++		return -ENOMEM;
++	}
++	if (blk_dread(desc, 1, 1, g->hdr_p) != 1) {
++		printf("%s: refused: cannot read primary GPT header\n", cmd);
++		return -EIO;
++	}
++	if (blk_dread(desc, disk_last_lba, 1, g->hdr_b) != 1) {
++		printf("%s: refused: cannot read backup GPT header\n", cmd);
++		return -EIO;
++	}
++	ph = (gpt_header *)g->hdr_p;
++	bh = (gpt_header *)g->hdr_b;
++	g->ph = ph;
++	g->bh = bh;
++	err = slot_gpt_check_header(cmd, ph, "primary", 1,
++				     disk_last_lba, disk_last_lba);
++	if (err)
++		return err;
++	err = slot_gpt_check_header(cmd, bh, "backup", disk_last_lba, 1,
++				     disk_last_lba);
++	if (err)
++		return err;
++	num_entries = le32_to_cpu(ph->num_partition_entries);
++	entry_bytes = num_entries * le32_to_cpu(ph->sizeof_partition_entry);
++	entry_blocks = (entry_bytes + blksz - 1) / blksz;
++	if (num_entries != le32_to_cpu(bh->num_partition_entries) ||
++	    le32_to_cpu(ph->sizeof_partition_entry) !=
++		le32_to_cpu(bh->sizeof_partition_entry) ||
++	    le64_to_cpu(ph->first_usable_lba) !=
++		le64_to_cpu(bh->first_usable_lba) ||
++	    le64_to_cpu(ph->last_usable_lba) !=
++		le64_to_cpu(bh->last_usable_lba) ||
++	    memcmp(&ph->disk_guid, &bh->disk_guid,
++		   sizeof(ph->disk_guid)) != 0 ||
++	    le32_to_cpu(ph->partition_entry_array_crc32) !=
++		le32_to_cpu(bh->partition_entry_array_crc32)) {
++		printf("%s: refused: primary and backup GPT headers disagree\n",
++		       cmd);
++		return -EINVAL;
++	}
++	g->entry_bytes = entry_bytes;
++	g->entry_blocks = entry_blocks;
++	pri_lba = (lbaint_t)le64_to_cpu(ph->partition_entry_lba);
++	bak_lba = (lbaint_t)le64_to_cpu(bh->partition_entry_lba);
++	g->pri_lba = pri_lba;
++	g->bak_lba = bak_lba;
++	ent_size = (size_t)entry_blocks * blksz;
++	g->ent_size = ent_size;
++	g->ent_p = memalign(ARCH_DMA_MINALIGN, ent_size);
++	g->ent_b = memalign(ARCH_DMA_MINALIGN, ent_size);
++	if (!g->ent_p || !g->ent_b) {
++		printf("%s: out of memory\n", cmd);
++		return -ENOMEM;
++	}
++	if (blk_dread(desc, pri_lba, entry_blocks, g->ent_p) != entry_blocks) {
++		printf("%s: refused: cannot read primary GPT entries\n", cmd);
++		return -EIO;
++	}
++	if (blk_dread(desc, bak_lba, entry_blocks, g->ent_b) != entry_blocks) {
++		printf("%s: refused: cannot read backup GPT entries\n", cmd);
++		return -EIO;
++	}
++	if (slot_gpt_crc(g->ent_p, entry_bytes) !=
++		le32_to_cpu(ph->partition_entry_array_crc32) ||
++	    slot_gpt_crc(g->ent_b, entry_bytes) !=
++		le32_to_cpu(bh->partition_entry_array_crc32)) {
++		printf("%s: refused: GPT entry array CRC mismatch\n", cmd);
++		return -EINVAL;
++	}
++	if (memcmp(g->ent_p, g->ent_b, entry_bytes) != 0) {
++		printf("%s: refused: primary and backup GPT entry arrays differ\n",
++		       cmd);
++		return -EINVAL;
++	}
++
++	for (i = 0; i < (int)num_entries; i++) {
++		gpt_entry *e = (gpt_entry *)(g->ent_p +
++					     (size_t)i * SLOT_GPT_ENTRY_SIZE);
++
++		if (slot_gpt_name_is(e, "boot_a")) {
++			if (g->a_idx >= 0) {
++				printf("%s: refused: duplicate boot_a entry\n",
++				       cmd);
++				return -EINVAL;
++			}
++			g->a_idx = i;
++		}
++		if (slot_gpt_name_is(e, "boot_b")) {
++			if (g->b_idx >= 0) {
++				printf("%s: refused: duplicate boot_b entry\n",
++				       cmd);
++				return -EINVAL;
++			}
++			g->b_idx = i;
++		}
++	}
++	if (g->a_idx < 0 || g->b_idx < 0) {
++		printf("%s: refused: GPT lacks boot_a or boot_b\n", cmd);
++		return -EINVAL;
++	}
++	err = slot_gpt_check_boot_entry(cmd,
++		(gpt_entry *)(g->ent_p + (size_t)g->a_idx *
++			      SLOT_GPT_ENTRY_SIZE), ph, "boot_a");
++	if (err)
++		return err;
++	err = slot_gpt_check_boot_entry(cmd,
++		(gpt_entry *)(g->ent_p + (size_t)g->b_idx *
++			      SLOT_GPT_ENTRY_SIZE), ph, "boot_b");
++	return err;
++}
++
++static int do_slot_mark_successful(struct cmd_tbl *cmdtp, int flag, int argc,
++				   char *const argv[])
++{
++	struct slot_gpt g;
++	u8 *hdr_r = NULL, *ent_r = NULL;
++	gpt_entry *e_a, *e_b, *target_p, *target_b;
++	u32 new_array_crc, rb_array_crc;
++	u64 a_attr, b_attr, attrs, new_attr;
++	int target_idx, err = 0;
++	bool a_active, b_active;
++	char slot;
++
++	if (argc != 4)
++		return CMD_RET_USAGE;
++	if (strlen(argv[3]) != 1) {
++		printf("slot_mark_successful: slot must be a or b\n");
++		return CMD_RET_FAILURE;
++	}
++	slot = (char)tolower((unsigned char)argv[3][0]);
++	if (slot != 'a' && slot != 'b') {
++		printf("slot_mark_successful: slot must be a or b\n");
++		return CMD_RET_FAILURE;
++	}
++	memset(&g, 0, sizeof(g));
++	err = slot_gpt_read(&g, "slot_mark_successful", argv[1], argv[2]);
++	if (err)
++		goto out;
++	e_a = (gpt_entry *)(g.ent_p + (size_t)g.a_idx * SLOT_GPT_ENTRY_SIZE);
++	e_b = (gpt_entry *)(g.ent_p + (size_t)g.b_idx * SLOT_GPT_ENTRY_SIZE);
++	a_attr = slot_gpt_attr_get(e_a);
++	b_attr = slot_gpt_attr_get(e_b);
++	a_active = !!(a_attr & SLOT_GPT_ATTR_ACTIVE);
++	b_active = !!(b_attr & SLOT_GPT_ATTR_ACTIVE);
++	if (a_active == b_active) {
++		printf("slot_mark_successful: refused: exactly one boot slot must have the active bit set (boot_a=%d boot_b=%d)\n",
++		       a_active ? 1 : 0, b_active ? 1 : 0);
++		err = -EINVAL;
++		goto out;
++	}
++	if ((slot == 'a' && !a_active) || (slot == 'b' && !b_active)) {
++		printf("slot_mark_successful: refused: running slot %c does not match the active GPT slot\n",
++		       slot);
++		err = -EINVAL;
++		goto out;
++	}
++	target_idx = (slot == 'a') ? g.a_idx : g.b_idx;
++	attrs = (slot == 'a') ? a_attr : b_attr;
++	target_p = (gpt_entry *)(g.ent_p +
++				  (size_t)target_idx * SLOT_GPT_ENTRY_SIZE);
++	target_b = (gpt_entry *)(g.ent_b +
++				  (size_t)target_idx * SLOT_GPT_ENTRY_SIZE);
++	if (slot_gpt_attr_get(target_b) != attrs) {
++		printf("slot_mark_successful: refused: backup copy of boot_%c differs\n",
++		       slot);
++		err = -EINVAL;
++		goto out;
++	}
++	if (attrs & SLOT_GPT_ATTR_UNBOOTABLE) {
++		printf("slot_mark_successful: refused: boot_%c is marked unbootable\n",
++		       slot);
++		err = -EPERM;
++		goto out;
++	}
++	if (!(attrs & SLOT_GPT_ATTR_PRIORITY)) {
++		printf("slot_mark_successful: refused: active boot_%c has priority 0\n",
++		       slot);
++		err = -EINVAL;
++		goto out;
++	}
++	if (attrs & SLOT_GPT_ATTR_SUCCESSFUL) {
++		printf("slot_mark_successful: boot_%c already has successful=1; no write\n",
++		       slot);
++		goto out;
++	}
++
++	new_attr = attrs | SLOT_GPT_ATTR_SUCCESSFUL;
++	slot_gpt_attr_set(target_p, new_attr);
++	slot_gpt_attr_set(target_b, new_attr);
++	new_array_crc = slot_gpt_crc(g.ent_p, g.entry_bytes);
++	if (new_array_crc != slot_gpt_crc(g.ent_b, g.entry_bytes)) {
++		printf("slot_mark_successful: internal error: entry copies differ after change\n");
++		err = -EIO;
++		goto out;
++	}
++	g.ph->partition_entry_array_crc32 = cpu_to_le32(new_array_crc);
++	g.bh->partition_entry_array_crc32 = cpu_to_le32(new_array_crc);
++	slot_gpt_fix_header(g.ph);
++	slot_gpt_fix_header(g.bh);
++
++	hdr_r = memalign(ARCH_DMA_MINALIGN, g.blksz);
++	ent_r = memalign(ARCH_DMA_MINALIGN, g.ent_size);
++	if (!hdr_r || !ent_r) {
++		printf("slot_mark_successful: out of memory\n");
++		err = -ENOMEM;
++		goto out;
++	}
++	if (blk_dwrite(g.desc, g.pri_lba, g.entry_blocks, g.ent_p) !=
++	    g.entry_blocks) {
++		printf("slot_mark_successful: FAILED: primary GPT entry write\n");
++		err = -EIO;
++		goto out;
++	}
++	if (blk_dwrite(g.desc, 1, 1, g.hdr_p) != 1) {
++		printf("slot_mark_successful: FAILED: primary GPT header write\n");
++		err = -EIO;
++		goto out;
++	}
++	if (blk_dwrite(g.desc, g.bak_lba, g.entry_blocks, g.ent_b) !=
++	    g.entry_blocks) {
++		printf("slot_mark_successful: FAILED: backup GPT entry write\n");
++		err = -EIO;
++		goto out;
++	}
++	if (blk_dwrite(g.desc, g.disk_last_lba, 1, g.hdr_b) != 1) {
++		printf("slot_mark_successful: FAILED: backup GPT header write\n");
++		err = -EIO;
++		goto out;
++	}
++
++	if (blk_dread(g.desc, g.pri_lba, g.entry_blocks, ent_r) !=
++	    g.entry_blocks) {
++		printf("slot_mark_successful: FAILED: primary GPT entry read-back\n");
++		err = -EIO;
++		goto out;
++	}
++	rb_array_crc = slot_gpt_crc(ent_r, g.entry_bytes);
++	if (rb_array_crc != new_array_crc ||
++	    memcmp(ent_r, g.ent_p, g.ent_size) != 0 ||
++	    slot_gpt_attr_get((gpt_entry *)(ent_r +
++		(size_t)target_idx * SLOT_GPT_ENTRY_SIZE)) != new_attr) {
++		printf("slot_mark_successful: FAILED: primary GPT entries read-back mismatch\n");
++		err = -EIO;
++		goto out;
++	}
++	if (blk_dread(g.desc, 1, 1, hdr_r) != 1) {
++		printf("slot_mark_successful: FAILED: primary GPT header read-back\n");
++		err = -EIO;
++		goto out;
++	}
++	if (memcmp(hdr_r, g.hdr_p, g.blksz) != 0 ||
++	    slot_gpt_check_header("slot_mark_successful",
++				   (gpt_header *)hdr_r, "primary read-back", 1,
++				   g.disk_last_lba, g.disk_last_lba) != 0 ||
++	    le32_to_cpu(((gpt_header *)hdr_r)->partition_entry_array_crc32) !=
++		rb_array_crc) {
++		printf("slot_mark_successful: FAILED: primary GPT header read-back mismatch\n");
++		err = -EIO;
++		goto out;
++	}
++	if (blk_dread(g.desc, g.bak_lba, g.entry_blocks, ent_r) !=
++	    g.entry_blocks) {
++		printf("slot_mark_successful: FAILED: backup GPT entry read-back\n");
++		err = -EIO;
++		goto out;
++	}
++	if (slot_gpt_crc(ent_r, g.entry_bytes) != rb_array_crc ||
++	    memcmp(ent_r, g.ent_b, g.ent_size) != 0) {
++		printf("slot_mark_successful: FAILED: backup GPT entries read-back mismatch\n");
++		err = -EIO;
++		goto out;
++	}
++	if (blk_dread(g.desc, g.disk_last_lba, 1, hdr_r) != 1) {
++		printf("slot_mark_successful: FAILED: backup GPT header read-back\n");
++		err = -EIO;
++		goto out;
++	}
++	if (memcmp(hdr_r, g.hdr_b, g.blksz) != 0 ||
++	    slot_gpt_check_header("slot_mark_successful",
++				   (gpt_header *)hdr_r, "backup read-back",
++				   g.disk_last_lba, 1, g.disk_last_lba) != 0 ||
++	    le32_to_cpu(((gpt_header *)hdr_r)->partition_entry_array_crc32) !=
++		rb_array_crc) {
++		printf("slot_mark_successful: FAILED: backup GPT header read-back mismatch\n");
++		err = -EIO;
++		goto out;
++	}
++	printf("slot_mark_successful: boot_%c successful=1 written to GPT primary and backup\n",
++	       slot);
++
++out:
++	free(ent_r);
++	free(hdr_r);
++	slot_gpt_free(&g);
++	return err ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
++}
++
++U_BOOT_CMD(slot_mark_successful, 4, 1, do_slot_mark_successful,
++	   "Mark the running U-Boot slot successful in the GPT",
++	   "<interface> <dev> <slot>\n"
++	   " - set successful bit 54 on boot_<slot> in both GPT copies\n"
++	   "   after validating both copies and the active slot\n");
++
+ /**
+  * do_gpt(): Perform GPT operations
+  *

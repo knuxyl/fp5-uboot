@@ -1,0 +1,32 @@
+arm64: dts: qcom: qcm6490-fairphone-fp5: set USB host role by default
+
+The FP5's PMK8350 RTC is shared with the modem and is read-only at the SPMI
+arbiter: a write to its control register 0x6146 is rejected with "disallowed
+SPMI write to sid=0, addr=0x6146".  Do not add "allow-set-time"; without it
+rtc-pm8xxx takes the nvmem/UEFI offset path and returns -ENODEV without any
+SPMI write.  The filename is kept for continuity with the earlier patch.
+
+Add role-switch-default-mode = "host" to &usb_1, carrying the policy of
+kernel patch 0003 into this DTS.  The kernel's installed /dtb is not the live
+tree: grub.cfg has no devicetree line and U-Boot uses its built-in FDT while
+fdtfile is unset.  Trade-off from 0003: the ttyGS0 CDC-ACM gadget does not
+enumerate until UCSI switches the port to device; the ttyMSM0 and tty0
+consoles are unaffected.
+
+Apply to U-Boot from its repository root with patch -p1.  This is not a
+kernel patch and must not go into the kernel's Portage patch directory.
+
+---
+ dts/upstream/src/arm64/qcom/qcm6490-fairphone-fp5.dts | 1 +
+ 1 file changed, 1 insertion(+)
+
+--- a/dts/upstream/src/arm64/qcom/qcm6490-fairphone-fp5.dts
++++ b/dts/upstream/src/arm64/qcom/qcm6490-fairphone-fp5.dts
+@@ -1526,6 +1526,7 @@
+ &usb_1 {
+ 	dr_mode = "otg";
+ 	usb-role-switch;
++	role-switch-default-mode = "host";
+ 
+ 	status = "okay";
+ };

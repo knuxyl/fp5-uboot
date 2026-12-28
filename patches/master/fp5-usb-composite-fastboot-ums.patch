@@ -1,0 +1,620 @@
+--- a/drivers/usb/gadget/f_fastboot.c
++++ b/drivers/usb/gadget/f_fastboot.c
+@@ -15,12 +15,15 @@
+ #include <fastboot.h>
+ #include <log.h>
+ #include <malloc.h>
++#include <time.h>
+ #include <linux/printk.h>
++#include <linux/string.h>
+ #include <linux/usb/ch9.h>
+ #include <linux/usb/gadget.h>
+ #include <linux/usb/composite.h>
+ #include <linux/compiler.h>
+ #include <g_dnl.h>
++#include <usb_mass_storage.h>
+ 
+ #define FASTBOOT_INTERFACE_CLASS	0xff
+ #define FASTBOOT_INTERFACE_SUB_CLASS	0x42
+@@ -71,6 +74,14 @@
+ 
+ static struct f_fastboot *fastboot_func;
+ 
++/*
++ * A host killed during a download stops sending data without a USB reset.
++ * Return to command mode after this idle time so a new client is answered.
++ */
++#define FASTBOOT_DOWNLOAD_TIMEOUT_MS	5000
++static unsigned long fastboot_dl_last;
++static int fastboot_dl_active;
++
+ static struct usb_endpoint_descriptor fs_ep_in = {
+ 	.bLength            = USB_DT_ENDPOINT_SIZE,
+ 	.bDescriptorType    = USB_DT_ENDPOINT,
+@@ -271,6 +282,8 @@
+ {
+ 	f->os_desc_table = NULL;
+ 	list_del(&fb_os_desc.ext_prop);
++	fastboot_dl_active = 0;
++	fastboot_data_reset();
+ 	memset(fastboot_func, 0, sizeof(*fastboot_func));
+ }
+ 
+@@ -278,6 +291,8 @@
+ {
+ 	struct f_fastboot *f_fb = func_to_fastboot(f);
+ 
++	fastboot_dl_active = 0;
++	fastboot_data_reset();
+ 	usb_ep_disable(f_fb->out_ep);
+ 	usb_ep_disable(f_fb->in_ep);
+ 
+@@ -321,6 +336,8 @@
+ 	struct f_fastboot *f_fb = func_to_fastboot(f);
+ 	const struct usb_endpoint_descriptor *d;
+ 
++	fastboot_dl_active = 0;
++	fastboot_data_reset();
+ 	debug("%s: func: %s intf: %d alt: %d\n",
+ 	      __func__, f->name, interface, alt);
+ 
+@@ -397,6 +414,31 @@
+ }
+ DECLARE_GADGET_BIND_CALLBACK(usb_dnl_fastboot, fastboot_add);
+ 
++#if IS_ENABLED(CONFIG_USB_FUNCTION_MASS_STORAGE)
++static int fastboot_ums_add(struct usb_configuration *c)
++{
++	int ret;
++	int ums_n;
++
++	ret = fastboot_add(c);
++	if (ret)
++		return ret;
++
++	ums_get(&ums_n);
++	if (!ums_n)
++		return 0;
++
++	ret = fsg_add(c);
++	if (ret) {
++		puts("UMS unavailable; continuing with fastboot only\n");
++		ums_fini();
++	}
++
++	return 0;
++}
++DECLARE_GADGET_BIND_CALLBACK(usb_dnl_fastboot_ums, fastboot_ums_add);
++#endif
++
+ static int fastboot_tx_write(const char *buffer, unsigned int buffer_size)
+ {
+ 	struct usb_request *in_req = fastboot_func->in_req;
+@@ -420,7 +462,7 @@
+ 
+ static void compl_do_reset(struct usb_ep *ep, struct usb_request *req)
+ {
+-	g_dnl_unregister();
++	g_dnl_trigger_detach();
+ 	fastboot_handle_boot(FASTBOOT_COMMAND_REBOOT, true);
+ }
+ 
+@@ -448,6 +490,34 @@
+ 	return rx_remain;
+ }
+ 
++static int fastboot_dl_is_command(const unsigned char *buffer, unsigned int size)
++{
++	static const char * const commands[] = {
++		"getvar", "download", "flash", "erase", "boot", "continue",
++		"reboot", "reboot-bootloader", "reboot-fastboot",
++		"reboot-recovery", "set_active", "oem", "UCmd", "ACmd",
++		"flashing",
++	};
++	unsigned int i, len;
++
++	if (size < 3 || size > 127)
++		return 0;
++	for (i = 0; i < size; i++) {
++		if (buffer[i] != '\0' &&
++		    (buffer[i] < 0x20 || buffer[i] > 0x7e))
++			return 0;
++	}
++	for (i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
++		len = strlen(commands[i]);
++		if (size >= len && !memcmp(buffer, commands[i], len) &&
++		    (size == len || buffer[len] == ':' ||
++		     buffer[len] == ' ' || buffer[len] == '\0'))
++			return 1;
++	}
++
++	return 0;
++}
++
+ static void rx_handler_dl_image(struct usb_ep *ep, struct usb_request *req)
+ {
+ 	char response[FASTBOOT_RESPONSE_LEN] = {0};
+@@ -460,6 +530,20 @@
+ 		return;
+ 	}
+ 
++	if (fastboot_dl_active &&
++	    (get_timer(fastboot_dl_last) >= FASTBOOT_DOWNLOAD_TIMEOUT_MS ||
++	     fastboot_dl_is_command(buffer, buffer_size))) {
++		/* First packet after a dead download: handle it as a command. */
++		fastboot_dl_active = 0;
++		fastboot_data_reset();
++		req->complete = rx_handler_command;
++		req->length = EP_BUFFER_SIZE;
++		rx_handler_command(ep, req);
++		return;
++	}
++
++	fastboot_dl_last = get_timer(0);
++
+ 	if (buffer_size < transfer_size)
+ 		transfer_size = buffer_size;
+ 
+@@ -468,6 +552,7 @@
+ 		fastboot_tx_write_str(response);
+ 	} else if (!fastboot_data_remaining()) {
+ 		fastboot_data_complete(response);
++		fastboot_dl_active = 0;
+ 
+ 		/*
+ 		 * Reset global transfer variable
+@@ -484,6 +569,32 @@
+ 	usb_ep_queue(ep, req, 0);
+ }
+ 
++void fastboot_usb_poll(void)
++{
++	struct usb_request *req;
++	int ret;
++
++	if (!fastboot_dl_active || !fastboot_func || !fastboot_func->out_req)
++		return;
++	if (get_timer(fastboot_dl_last) < FASTBOOT_DOWNLOAD_TIMEOUT_MS)
++		return;
++
++	req = fastboot_func->out_req;
++	fastboot_dl_active = 0;
++	fastboot_data_reset();
++
++	req->complete = rx_handler_command;
++	req->length = EP_BUFFER_SIZE;
++	usb_ep_dequeue(fastboot_func->out_ep, req);
++
++	req->actual = 0;
++	req->status = 0;
++	ret = usb_ep_queue(fastboot_func->out_ep, req, 0);
++	if (ret)
++		printf("Error %d on queue\n", ret);
++	puts("Fastboot download timed out; ready for commands\n");
++}
++
+ static void do_exit_on_complete(struct usb_ep *ep, struct usb_request *req)
+ {
+ 	g_dnl_trigger_detach();
+@@ -554,6 +665,8 @@
+ 	}
+ 
+ 	if (!strncmp("DATA", response, 4)) {
++		fastboot_dl_active = 1;
++		fastboot_dl_last = get_timer(0);
+ 		req->complete = rx_handler_dl_image;
+ 		req->length = rx_bytes_expected(ep);
+ 	}
+--- a/drivers/usb/gadget/f_mass_storage.c
++++ b/drivers/usb/gadget/f_mass_storage.c
+@@ -242,6 +242,7 @@
+ #include <config.h>
+ #include <div64.h>
+ #include <env.h>
++#include <fastboot.h>
+ #include <hexdump.h>
+ #include <log.h>
+ #include <malloc.h>
+@@ -657,6 +658,9 @@
+ 		if (common->thread_wakeup_needed)
+ 			break;
+ 
++		if (g_dnl_detach())
++			return -EIO;
++
+ 		if (++i == 20000) {
+ 			busy_indicator();
+ 			i = 0;
+@@ -665,9 +669,15 @@
+ 			if (common->eject)
+ 				return -EPIPE;
+ 
+-			/* Handle CTRL+C */
+-			if (ctrlc())
++			/* Handle key abort / CTRL+C */
++			if (IS_ENABLED(CONFIG_CMD_UMS_ABORT_KEYED)) {
++				if (tstc()) {
++					getchar();
++					return -EPIPE;
++				}
++			} else if (ctrlc()) {
+ 				return -EPIPE;
++			}
+ 
+ 			/* Check cable connection */
+ 			if (!g_dnl_board_usb_cable_connected())
+@@ -675,7 +685,11 @@
+ 		}
+ 
+ 		schedule();
+-		dm_usb_gadget_handle_interrupts(udcdev);
++		if (udcdev)
++			dm_usb_gadget_handle_interrupts(udcdev);
++#if CONFIG_IS_ENABLED(USB_FUNCTION_FASTBOOT)
++		fastboot_usb_poll();
++#endif
+ 	}
+ 	common->thread_wakeup_needed = 0;
+ 
+@@ -2402,6 +2416,10 @@
+ {
+ 	int ret;
+ 	struct fsg_common	*common = the_fsg_common;
++
++	if (!common)
++		return -EINVAL;
++
+ 	/* The main loop */
+ 	do {
+ 		if (exception_in_progress(common)) {
+@@ -2498,7 +2516,8 @@
+ 	for (i = 0; i < nluns; i++) {
+ 		common->luns[i].removable = 1;
+ 
+-		rc = fsg_lun_open(&common->luns[i], ums[i].num_sectors, ums->block_dev.blksz, "");
++		rc = fsg_lun_open(&common->luns[i], ums[i].num_sectors,
++				  ums[i].block_dev.blksz, "");
+ 		if (rc)
+ 			goto error_luns;
+ 	}
+@@ -2649,6 +2668,7 @@
+ 	}
+ 
+ 	fsg_common_release(fsg->common);
++	the_fsg_common = NULL;
+ 	free(fsg->function.descriptors);
+ 	free(fsg->function.hs_descriptors);
+ 	free(fsg->function.ss_descriptors);
+@@ -2770,8 +2790,10 @@
+ 
+ 	rc = usb_add_function(c, &fsg->function);
+ 
+-	if (rc)
++	if (rc) {
++		common->fsg = NULL;
+ 		kfree(fsg);
++	}
+ 
+ 	return rc;
+ }
+@@ -2779,6 +2801,7 @@
+ int fsg_add(struct usb_configuration *c)
+ {
+ 	struct fsg_common *fsg_common;
++	int rc;
+ 
+ 	fsg_common = fsg_common_init(NULL, c->cdev);
+ 	if (IS_ERR(fsg_common))
+@@ -2793,7 +2816,13 @@
+ 
+ 	the_fsg_common = fsg_common;
+ 
+-	return fsg_bind_config(c->cdev, c, fsg_common);
++	rc = fsg_bind_config(c->cdev, c, fsg_common);
++	if (rc) {
++		the_fsg_common = NULL;
++		fsg_common_release(fsg_common);
++	}
++
++	return rc;
+ }
+ 
+ int fsg_init(struct ums *ums_devs, int count, struct udevice *udc)
+--- a/include/usb_mass_storage.h
++++ b/include/usb_mass_storage.h
+@@ -25,6 +25,9 @@
+ 	int hwpart;
+ };
+ 
++int ums_init(const char *devtype, const char *devnums_part_str);
++void ums_fini(void);
++struct ums *ums_get(int *count);
+ int fsg_init(struct ums *ums_devs, int count, struct udevice *udc);
+ void fsg_cleanup(void);
+ int fsg_main_thread(void *);
+--- a/cmd/usb_mass_storage.c
++++ b/cmd/usb_mass_storage.c
+@@ -10,6 +10,7 @@
+ #include <command.h>
+ #include <console.h>
+ #include <errno.h>
++#include <fastboot.h>
+ #include <g_dnl.h>
+ #include <malloc.h>
+ #include <part.h>
+@@ -50,7 +51,7 @@
+ static struct ums *ums;
+ static int ums_count;
+ 
+-static void ums_fini(void)
++void ums_fini(void)
+ {
+ 	int i;
+ 
+@@ -63,7 +64,7 @@
+ 
+ #define UMS_NAME_LEN 16
+ 
+-static int ums_init(const char *devtype, const char *devnums_part_str)
++int ums_init(const char *devtype, const char *devnums_part_str)
+ {
+ 	char *s, *t, *devnum_part_str, *name;
+ 	struct blk_desc *block_dev;
+@@ -72,6 +73,7 @@
+ 	int ret = -1;
+ 	struct ums *ums_new;
+ 
++	ums_fini();
+ 	s = strdup(devnums_part_str);
+ 	if (!s)
+ 		return -1;
+@@ -143,6 +145,13 @@
+ 	return ret;
+ }
+ 
++struct ums *ums_get(int *count)
++{
++	if (count)
++		*count = ums_count;
++	return ums;
++}
++
+ static int do_usb_mass_storage(struct cmd_tbl *cmdtp, int flag,
+ 			       int argc, char *const argv[])
+ {
+@@ -186,6 +195,7 @@
+ 		goto cleanup_board;
+ 	}
+ 
++	g_dnl_clear_detach();
+ 	rc = g_dnl_register("usb_dnl_ums");
+ 	if (rc) {
+ 		pr_err("g_dnl_register failed\n");
+@@ -268,3 +278,119 @@
+ 	"<USB_controller> [<devtype>] <dev[:part]>  e.g. ums 0 mmc 0\n"
+ 	"    devtype defaults to mmc"
+ );
++
++#if IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT) && IS_ENABLED(CONFIG_FASTBOOT)
++static int do_fastboot_ums(struct cmd_tbl *cmdtp, int flag,
++			   int argc, char *const argv[])
++{
++	const char *usb_controller;
++	const char *devtype = NULL;
++	const char *devnum = NULL;
++	unsigned int controller_index;
++	struct udevice *udc;
++	struct ums *ums_devs;
++	int ums_n = 0;
++	int rc;
++
++	if (argc < 2)
++		return CMD_RET_USAGE;
++
++	usb_controller = argv[1];
++	if (argc >= 4) {
++		devtype = argv[2];
++		devnum  = argv[3];
++	} else if (argc == 3) {
++		devtype = "mmc";
++		devnum  = argv[2];
++	}
++
++	if (devtype) {
++		rc = ums_init(devtype, devnum);
++		if (rc < 0) {
++			puts("UMS device unavailable; starting fastboot only\n");
++			ums_fini();
++		}
++	}
++
++	controller_index = (unsigned int)(simple_strtoul(
++				usb_controller, NULL, 0));
++	rc = udc_device_get_by_index(controller_index, &udc);
++	if (rc) {
++		pr_err("Couldn't init USB controller.\n");
++		rc = CMD_RET_FAILURE;
++		goto cleanup_ums_init;
++	}
++
++	ums_devs = ums_get(&ums_n);
++	rc = fsg_init(ums_devs, ums_n, udc);
++	if (rc) {
++		puts("UMS device unavailable; starting fastboot only\n");
++		ums_fini();
++	}
++
++	fastboot_init(NULL, 0);
++	g_dnl_clear_detach();
++	rc = g_dnl_register("usb_dnl_fastboot_ums");
++	if (rc) {
++		pr_err("g_dnl_register failed\n");
++		rc = CMD_RET_FAILURE;
++		goto cleanup_board;
++	}
++
++	if (!g_dnl_board_usb_cable_connected()) {
++		puts("USB cable not detected.\n");
++		rc = CMD_RET_FAILURE;
++		goto cleanup_register;
++	}
++
++	ums_get(&ums_n);
++	while (!g_dnl_detach()) {
++		if (IS_ENABLED(CONFIG_CMD_FASTBOOT_ABORT_KEYED)) {
++			if (tstc()) {
++				getchar();
++				puts("\rOperation aborted.\n");
++				break;
++			}
++		} else if (ctrlc()) {
++			break;
++		}
++
++		dm_usb_gadget_handle_interrupts(udc);
++		fastboot_usb_poll();
++
++		if (ums_n) {
++			rc = fsg_main_thread(NULL);
++			if (rc) {
++				if (g_dnl_detach())
++					break;
++				if (rc == -EIO)
++					printf("\rCheck USB cable connection\n");
++				else if (rc == -EPIPE)
++					printf("\rOperation aborted\n");
++				break;
++			}
++		}
++
++		schedule();
++	}
++
++	rc = CMD_RET_SUCCESS;
++
++cleanup_register:
++	g_dnl_unregister();
++	g_dnl_clear_detach();
++cleanup_board:
++	udc_device_put(udc);
++cleanup_ums_init:
++	ums_fini();
++
++	return rc;
++}
++
++U_BOOT_CMD(
++	fastboot_ums, 4, 1, do_fastboot_ums,
++	"run fastboot and UMS on one composite USB gadget",
++	"<USB_controller> [<devtype>] <dev[:part]>  e.g. fastboot_ums 0 mmc 2\n"
++	"    no device starts fastboot only with no UMS disk"
++);
++#endif
+--- a/include/fastboot.h
++++ b/include/fastboot.h
+@@ -211,6 +211,23 @@
+ void fastboot_data_complete(char *response);
+ 
+ /**
++ * fastboot_data_reset() - abandon an incomplete download transfer
++ *
++ * Clears the previous image size, the received and expected byte counters
++ * and the exported filesize without sending a response.
++ */
++void fastboot_data_reset(void);
++
++/**
++ * fastboot_usb_poll() - recover a stalled USB fastboot download
++ *
++ * Called from the fastboot USB service loops. Resets the gadget from the
++ * image-download state back to the command state when the host stops
++ * sending data, so a later fastboot command is handled again.
++ */
++void fastboot_usb_poll(void);
++
++/**
+  * fastboot_handle_multiresponse() - Called for each response to send
+  *
+  * @cmd: Command id that requested multiresponse
+--- a/drivers/fastboot/fb_command.c
++++ b/drivers/fastboot/fb_command.c
+@@ -265,10 +265,20 @@
+ 			} else {
+ 				int ret = console_record_readline(buf, sizeof(buf) - 5);
+ 
+-				if (ret < 0)
++				if (ret == -ENOSPC) {
++					/*
++					 * The record overflowed and cannot be read until it
++					 * is cleared.  Reset it and tell the host once so
++					 * the next multiresponse call returns OKAY.
++					 */
++					console_record_reset();
++					fastboot_response("INFO", response,
++							  "Console record overflowed; buffer cleared");
++				} else if (ret < 0) {
+ 					fastboot_fail("Error reading console", response);
+-				else
++				} else {
+ 					fastboot_response("INFO", response, "%s", buf);
++				}
+ 			}
+ 			break;
+ 		}
+@@ -448,6 +458,22 @@
+ }
+ 
+ /**
++ * fastboot_data_reset() - abandon an incomplete download transfer
++ *
++ * Clears the previous image size, the received and expected byte counters
++ * and the exported filesize without sending a response.
++ */
++void fastboot_data_reset(void)
++{
++	image_size = 0;
++	fastboot_bytes_expected = 0;
++	fastboot_bytes_received = 0;
++#if CONFIG_IS_ENABLED(ENV_SUPPORT)
++	env_set_hex("filesize", 0);
++#endif
++}
++
++/**
+  * flash() - write the downloaded image to the indicated partition.
+  *
+  * @cmd_parameter: Pointer to partition name
+--- a/drivers/fastboot/fb_getvar.c
++++ b/drivers/fastboot/fb_getvar.c
+@@ -207,8 +207,19 @@
+ 
+ static void getvar_current_slot(char *var_parameter, char *response)
+ {
+-	/* A/B not implemented, for now always return "a" */
+-	fastboot_okay("a", response);
++	const char *slot = CONFIG_IS_ENABLED(ENV_SUPPORT,
++					      (env_get("fastboot.current-slot")),
++					      (NULL));
++
++	/*
++	 * Stock U-Boot hardcodes "a" here.  The environment sets
++	 * fastboot.current-slot from the ABL-loaded slot; keep "a" as the
++	 * fallback when the variable is unset or empty.
++	 */
++	if (slot && slot[0])
++		fastboot_okay(slot, response);
++	else
++		fastboot_okay("a", response);
+ }
+ 
+ static void __maybe_unused getvar_has_slot(char *part_name, char *response)
+--- a/drivers/fastboot/fb_usb.c
++++ b/drivers/fastboot/fb_usb.c
+@@ -55,6 +55,7 @@
+ #endif
+ 		schedule();
+ 		dm_usb_gadget_handle_interrupts(udc);
++		fastboot_usb_poll();
+ 	}
+ 
+ out_unregister:
