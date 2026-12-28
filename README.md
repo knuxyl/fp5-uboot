@@ -10,9 +10,9 @@ Fairphone 5. It is installed as an Android boot image in `boot_a` or
 without changing the active slot.
 
 <p align="center">
-  <img src="media/splash.svg" alt="fp5-uboot splash" width="320">
-  <img src="media/loading.svg" alt="fp5-uboot loading" width="320">
-  <img src="media/fastboot.svg" alt="fp5-uboot fastboot" width="320">
+  <img src="media/splash.svg" alt="fp5-uboot splash (not ai created)" width="320">
+  <img src="media/loading.svg" alt="fp5-uboot loading (not ai created)" width="320">
+  <img src="media/fastboot.svg" alt="fp5-uboot fastboot (not ai created)" width="320">
 </p>
 
 > [!WARNING]
