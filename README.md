@@ -1,5 +1,7 @@
 # fp5-uboot
 
+(please note that this is not a serious project with strict guidelines or community members. its just me talking to a computer)
+
 U-Boot for the Fairphone 5 (Qualcomm QCM6490).
 
 `fp5-uboot` is an example U-Boot configuration and environment for the
